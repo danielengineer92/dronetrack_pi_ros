@@ -115,6 +115,8 @@ telemetry_node:
     # Blocked by default. Keep false unless testing in a safe simulation/controlled setup.
     allow_mavsdk_actions: false
     action_command_timeout: 3.0
+    action_telemetry_timeout: 2.0
+    action_airborne_altitude_m: 0.5
 
 autonomy_manager_node:
   ros__parameters:
@@ -255,7 +257,7 @@ control_node:
     min_battery_percent: 25.0   # block commands below this
     require_gps: false          # set true for outdoor flight
     require_armed: true         # block commands until pilot arms
-    min_altitude_m: 2.0         # reserved; altitude held by local NED down setpoint in stage 1
+    min_altitude_m: 2.0         # descent floor; stage 1 holds local NED altitude
 
     # ============================================================
     # Timing

@@ -239,7 +239,7 @@ class TrackerNode(Node):
         )
 
     def detection_callback(self, msg: DetectionArray) -> None:
-        current_time = time.time()
+        current_time = time.monotonic()
         self.detection_message_count += 1
         self.last_detection_message_time = current_time
 
@@ -289,7 +289,7 @@ class TrackerNode(Node):
         best_detection: Optional[Detection] = None
         best_score = -999.0
         usable_target_count = 0
-        current_time = time.time()
+        current_time = time.monotonic()
         target_memory_is_recent = (
             self.last_valid_target_time > 0.0
             and current_time - self.last_valid_target_time <= self.reacquisition_timeout
@@ -548,11 +548,11 @@ class TrackerNode(Node):
         if self.last_valid_target_time <= 0.0:
             return -1.0
         if current_time is None:
-            current_time = time.time()
+            current_time = time.monotonic()
         return float(current_time - self.last_valid_target_time)
 
     def publish_error(self) -> None:
-        current_time = time.time()
+        current_time = time.monotonic()
         self.expire_target_if_needed(current_time)
 
         msg = TargetError()
@@ -643,7 +643,7 @@ class TrackerNode(Node):
         )
 
     def report_status(self) -> None:
-        current_time = time.time()
+        current_time = time.monotonic()
         target_age = self.get_target_age(current_time)
 
         if self.last_detection_message_time > 0.0:

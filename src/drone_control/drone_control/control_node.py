@@ -369,7 +369,7 @@ class ControlNode(Node):
 
     def mission_command_callback(self, msg: MissionCommand) -> None:
         self.last_mission_command = msg
-        self.last_mission_command_time = time.time()
+        self.last_mission_command_time = time.monotonic()
         self.mission_command_count += 1
         self.last_mission_mode = str(msg.mode)
 
@@ -388,7 +388,7 @@ class ControlNode(Node):
 
     def target_error_callback(self, msg: TargetError) -> None:
         self.last_target_error = msg
-        self.last_target_error_time = time.time()
+        self.last_target_error_time = time.monotonic()
         self.target_error_count += 1
 
         is_locked = bool(msg.target_visible and msg.tracking_state == "LOCKED")
@@ -411,7 +411,7 @@ class ControlNode(Node):
 
     def telemetry_callback(self, msg: DroneTelemetry) -> None:
         self.last_telemetry = msg
-        self.last_telemetry_time = time.time()
+        self.last_telemetry_time = time.monotonic()
         self.telemetry_count += 1
         self.diagnostics.mark_received(
             self.telemetry_topic,
@@ -612,6 +612,7 @@ class ControlNode(Node):
         forward = self.clamp(forward, -self.max_velocity_forward, self.max_velocity_forward)
         right = self.clamp(right, -self.max_velocity_right, self.max_velocity_right)
         down = self.clamp(down, -self.max_velocity_down, self.max_velocity_down)
+        down = self.clamp_descent_to_altitude_floor(down)
         yaw = self.clamp(yaw, -self.max_yaw_rate, self.max_yaw_rate)
 
         forward = self.rate_limit_value(forward, self.last_command_forward, self.max_accel_forward * self.control_period)
@@ -619,6 +620,22 @@ class ControlNode(Node):
         down = self.rate_limit_value(down, self.last_command_down, self.max_accel_down * self.control_period)
         yaw = self.rate_limit_value(yaw, self.last_command_yaw, self.max_yaw_accel * self.control_period)
         return forward, right, down, yaw
+
+    def clamp_descent_to_altitude_floor(self, down: float) -> float:
+        # NED down is positive descent. The floor only constrains descent, never climb.
+        if down <= 0.0 or self.min_altitude_m <= 0.0 or self.last_telemetry is None:
+            return down
+
+        altitude = float(getattr(self.last_telemetry, "relative_altitude", float("nan")))
+        if not math.isfinite(altitude):
+            return down
+
+        margin_m = altitude - self.min_altitude_m
+        if margin_m <= 0.0:
+            return 0.0
+
+        max_descent_rate = margin_m / max(self.control_period, 1e-6)
+        return min(down, max_descent_rate)
 
     def publish_position_hold(
         self,
@@ -636,7 +653,7 @@ class ControlNode(Node):
             self.reset_position_hold_anchor()
             self.publish_idle(STATUS_BLOCKED_NO_LOCAL_POSITION)
             return
-        current_time = time.time()
+        current_time = time.monotonic()
         if update_yaw:
             yaw_rad = self.update_yaw_target(yaw_rate, current_time)
         else:
@@ -733,7 +750,7 @@ class ControlNode(Node):
         )
 
     def control_loop(self) -> None:
-        current_time = time.time()
+        current_time = time.monotonic()
         desired_yaw = 0.0
         mission = self.get_active_mission_command(current_time)
         mission_mode = "TRACK_CENTER" if mission is None else str(mission.mode).strip().upper()

@@ -165,7 +165,7 @@ class MissionExecutorNode(Node):
         self.event_log_directory = str(self.get_parameter("event_log_directory").value)
 
         self.state = MissionState.IDLE if self.mission_enabled else MissionState.DISABLED
-        self.state_enter_time = time.time()
+        self.state_enter_time = time.monotonic()
         self.mission_active = bool(self.auto_start and self.mission_enabled)
         self.action_command_id = 0
         self.actions_sent: set[str] = set()
@@ -211,7 +211,7 @@ class MissionExecutorNode(Node):
         # state chain. Each verb is dispatched to a _step_* handler.
         self.plan: MissionPlan = self._load_plan()
         self.step_index = 0
-        self.step_enter_time = time.time()
+        self.step_enter_time = time.monotonic()
         self._step_handlers = {
             "takeoff": self._step_takeoff,
             "prime_offboard": self._step_prime_offboard,
@@ -301,7 +301,7 @@ class MissionExecutorNode(Node):
         if self.last_telemetry is None:
             return None
         return {
-            "age_s": round(time.time() - self.last_telemetry_time, 3),
+            "age_s": round(time.monotonic() - self.last_telemetry_time, 3),
             "connected": bool(self.last_telemetry.connected),
             "armed": bool(self.last_telemetry.armed),
             "flight_mode": self.last_telemetry.flight_mode,
@@ -320,7 +320,7 @@ class MissionExecutorNode(Node):
         if self.last_target is None:
             return None
         return {
-            "age_s": round(time.time() - self.last_target_time, 3),
+            "age_s": round(time.monotonic() - self.last_target_time, 3),
             "visible": bool(self.last_target.target_visible),
             "tracking_state": self.last_target.tracking_state,
             "class": self.last_target.target_class,
@@ -395,7 +395,7 @@ class MissionExecutorNode(Node):
 
     def target_callback(self, msg: TargetError) -> None:
         self.last_target = msg
-        self.last_target_time = time.time()
+        self.last_target_time = time.monotonic()
         self.diagnostics.mark_received(
             self.target_error_topic,
             summary=f"visible={msg.target_visible}, state={msg.tracking_state}, dist={getattr(msg, 'distance_m', 0.0):.2f}",
@@ -403,7 +403,7 @@ class MissionExecutorNode(Node):
 
     def telemetry_callback(self, msg: DroneTelemetry) -> None:
         self.last_telemetry = msg
-        self.last_telemetry_time = time.time()
+        self.last_telemetry_time = time.monotonic()
         self.diagnostics.mark_received(
             self.telemetry_topic,
             summary=(
@@ -414,7 +414,7 @@ class MissionExecutorNode(Node):
 
     def publish_autonomy_request(self, enabled: bool) -> None:
         enabled = bool(enabled)
-        now = time.time()
+        now = time.monotonic()
         changed = self._last_autonomy_request != enabled
         if not changed and now - self._last_autonomy_request_publish_time < 1.0:
             return
@@ -430,7 +430,7 @@ class MissionExecutorNode(Node):
 
     def publish_offboard_request(self, enabled: bool) -> None:
         enabled = bool(enabled)
-        now = time.time()
+        now = time.monotonic()
         changed = self._last_offboard_request != enabled
         if not changed and now - self._last_offboard_request_publish_time < 1.0:
             return
@@ -450,17 +450,17 @@ class MissionExecutorNode(Node):
         self.get_logger().warning(f"Mission state: {self.state.value} -> {new_state.value}")
         self.log_event("state_transition", from_state=self.state.value, to_state=new_state.value)
         self.state = new_state
-        self.state_enter_time = time.time()
+        self.state_enter_time = time.monotonic()
 
     def telemetry_is_fresh(self) -> bool:
         if self.last_telemetry is None:
             return False
-        return time.time() - self.last_telemetry_time <= self.telemetry_timeout_s
+        return time.monotonic() - self.last_telemetry_time <= self.telemetry_timeout_s
 
     def preflight_ok(self) -> tuple[bool, str]:
         if self.last_telemetry is None:
             return False, "NO_TELEMETRY"
-        age = time.time() - self.last_telemetry_time
+        age = time.monotonic() - self.last_telemetry_time
         if age > self.telemetry_timeout_s:
             return False, f"TELEMETRY_STALE ({age:.2f}s)"
         if self.require_connected_for_mission and not bool(self.last_telemetry.connected):
@@ -485,9 +485,37 @@ class MissionExecutorNode(Node):
     def target_is_fresh_locked(self) -> bool:
         if self.last_target is None:
             return False
-        if time.time() - self.last_target_time > self.target_timeout_s:
+        if time.monotonic() - self.last_target_time > self.target_timeout_s:
             return False
         return bool(self.last_target.target_visible and self.last_target.tracking_state == "LOCKED")
+
+    def local_position_ready(self) -> bool:
+        if self.last_telemetry is None:
+            return False
+        return bool(getattr(self.last_telemetry, "local_position_valid", False)) and all(
+            math.isfinite(float(getattr(self.last_telemetry, field, float("nan"))))
+            for field in ("local_position_north", "local_position_east", "local_position_down")
+        )
+
+    def _check_airborne_local_or_hold(self, label: str) -> bool:
+        if self.last_telemetry is None:
+            reason = "NO_TELEMETRY"
+        else:
+            age = time.monotonic() - self.last_telemetry_time
+            if age > self.telemetry_timeout_s:
+                reason = f"TELEMETRY_STALE ({age:.2f}s)"
+            elif self.require_connected_for_mission and not bool(self.last_telemetry.connected):
+                reason = "PX4_NOT_CONNECTED"
+            elif not self.is_airborne():
+                reason = "NOT_AIRBORNE"
+            elif not self.local_position_ready():
+                reason = "LOCAL_POSITION_NOT_VALID"
+            else:
+                return True
+
+        self.publish_mission_command("HOLD", True, f"{label} blocked: {reason}")
+        self.publish_state(f"{label} blocked: {reason}")
+        return False
 
     def target_distance_ready(self) -> bool:
         if not self.target_is_fresh_locked() or self.last_target is None:
@@ -674,7 +702,7 @@ class MissionExecutorNode(Node):
     # ------------------------------------------------------------------
     def _start_plan(self) -> None:
         self.step_index = 0
-        self.step_enter_time = time.time()
+        self.step_enter_time = time.monotonic()
         if self.plan.steps:
             self.transition(MissionState[self.plan.steps[0].state_name])
         self.log_event("plan_started", plan=self.plan.name, steps=[s.type for s in self.plan.steps])
@@ -682,7 +710,7 @@ class MissionExecutorNode(Node):
     def advance(self) -> None:
         prev = self.plan.steps[self.step_index].type if self.step_index < len(self.plan.steps) else "?"
         self.step_index += 1
-        self.step_enter_time = time.time()
+        self.step_enter_time = time.monotonic()
         if self.step_index < len(self.plan.steps):
             nxt = self.plan.steps[self.step_index]
             self.get_logger().warning(f"Mission step '{prev}' done -> step {self.step_index} '{nxt.type}'")
@@ -691,7 +719,7 @@ class MissionExecutorNode(Node):
             self.log_event("plan_complete", last_step=prev)
 
     def step_age(self) -> float:
-        return time.time() - self.step_enter_time
+        return time.monotonic() - self.step_enter_time
 
     def _enter_complete(self) -> None:
         self.transition(MissionState.COMPLETE)
@@ -791,6 +819,9 @@ class MissionExecutorNode(Node):
         return timeout > 0.0 and age > timeout
 
     def _step_approach(self, step) -> bool:
+        if not self._check_airborne_local_or_hold("approach"):
+            self.publish_offboard_request(False)
+            return False
         self.publish_offboard_request(True)
         self.publish_mission_command("APPROACH_TARGET", True, "approach using distance estimate")
         dist_text = "none"
@@ -804,6 +835,9 @@ class MissionExecutorNode(Node):
         return age > timeout
 
     def _step_orbit(self, step) -> bool:
+        if not self._check_airborne_local_or_hold("orbit"):
+            self.publish_offboard_request(False)
+            return False
         self.publish_offboard_request(True)
         if self.require_distance_for_orbit and not self.target_distance_ready():
             self.publish_mission_command("TRACK_CENTER", True, "waiting for valid distance before orbit")

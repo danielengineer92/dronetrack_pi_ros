@@ -60,6 +60,7 @@ ACTION_RECEIVED = "MAVSDK_ACTION_RECEIVED"
 ACTION_SENT = "MAVSDK_ACTION_SENT"
 ACTION_FAILED = "MAVSDK_ACTION_FAILED"
 ACTION_IGNORED = "MAVSDK_ACTION_IGNORED"
+ACTION_BLOCKED = "MAVSDK_ACTION_BLOCKED"
 
 MAV_CMD_DO_ORBIT = 34
 MAV_COMP_ID_AUTOPILOT1 = 1
@@ -105,6 +106,8 @@ class TelemetryNode(Node):
         self.declare_parameter('action_command_topic', '/drone/mavsdk/action_command')
         self.declare_parameter('allow_mavsdk_actions', False)
         self.declare_parameter('action_command_timeout', 3.0)
+        self.declare_parameter('action_telemetry_timeout', 2.0)
+        self.declare_parameter('action_airborne_altitude_m', 0.5)
 
         # Read parameters
         self._connection_url: str = str(self.get_parameter('connection_url').value)
@@ -127,6 +130,8 @@ class TelemetryNode(Node):
         self._action_command_topic: str = str(self.get_parameter('action_command_topic').value)
         self._allow_mavsdk_actions: bool = bool(self.get_parameter('allow_mavsdk_actions').value)
         self._action_command_timeout: float = float(self.get_parameter('action_command_timeout').value)
+        self._action_telemetry_timeout: float = float(self.get_parameter('action_telemetry_timeout').value)
+        self._action_airborne_altitude_m: float = float(self.get_parameter('action_airborne_altitude_m').value)
 
         self._validate_parameters()
 
@@ -148,6 +153,10 @@ class TelemetryNode(Node):
         self._handled_action_key_order: list[tuple[int, str, int, int, str]] = []
         self._action_in_progress: bool = False
         self._prime_hold_position: Optional[tuple[float, float, float, float]] = None
+        self._last_position_time: float = 0.0
+        self._last_local_position_time: float = 0.0
+        self._last_armed_time: float = 0.0
+        self._last_landed_state_time: float = 0.0
 
         # Telemetry data protected by lock
         self._data_lock = threading.Lock()
@@ -275,6 +284,10 @@ class TelemetryNode(Node):
             raise ValueError(f'min_battery_percent must be >= 0, got {self._min_battery_percent}')
         if self._action_command_timeout <= 0.0:
             raise ValueError(f'action_command_timeout must be > 0, got {self._action_command_timeout}')
+        if self._action_telemetry_timeout <= 0.0:
+            raise ValueError(f'action_telemetry_timeout must be > 0, got {self._action_telemetry_timeout}')
+        if self._action_airborne_altitude_m < 0.0:
+            raise ValueError(f'action_airborne_altitude_m must be >= 0, got {self._action_airborne_altitude_m}')
 
     def _control_command_callback(self, msg: ControlCommand) -> None:
         with self._command_lock:
@@ -417,17 +430,20 @@ class TelemetryNode(Node):
         async for position in drone.telemetry.position():
             if not self._running:
                 return
+            now = time.monotonic()
             with self._data_lock:
                 self._telemetry_data['latitude'] = position.latitude_deg
                 self._telemetry_data['longitude'] = position.longitude_deg
                 self._telemetry_data['absolute_altitude'] = position.absolute_altitude_m
                 self._telemetry_data['relative_altitude'] = position.relative_altitude_m
+                self._last_position_time = now
 
     async def _stream_position_velocity_ned(self, drone) -> None:
         try:
             async for pv in drone.telemetry.position_velocity_ned():
                 if not self._running:
                     return
+                now = time.monotonic()
                 with self._data_lock:
                     self._telemetry_data['local_position_valid'] = True
                     self._telemetry_data['local_position_north'] = float(pv.position.north_m)
@@ -436,6 +452,7 @@ class TelemetryNode(Node):
                     self._telemetry_data['velocity_north'] = float(pv.velocity.north_m_s)
                     self._telemetry_data['velocity_east'] = float(pv.velocity.east_m_s)
                     self._telemetry_data['velocity_down'] = float(pv.velocity.down_m_s)
+                    self._last_local_position_time = now
         except Exception as exc:
             with self._data_lock:
                 self._telemetry_data['local_position_valid'] = False
@@ -468,8 +485,10 @@ class TelemetryNode(Node):
         async for is_armed in drone.telemetry.armed():
             if not self._running:
                 return
+            now = time.monotonic()
             with self._data_lock:
                 self._telemetry_data['armed'] = is_armed
+                self._last_armed_time = now
 
     async def _stream_flight_mode(self, drone) -> None:
         async for flight_mode in drone.telemetry.flight_mode():
@@ -482,8 +501,10 @@ class TelemetryNode(Node):
         async for landed_state in drone.telemetry.landed_state():
             if not self._running:
                 return
+            now = time.monotonic()
             with self._data_lock:
                 self._telemetry_data['landed_state'] = str(landed_state)
+                self._last_landed_state_time = now
 
     async def _stream_health(self, drone) -> None:
         async for health in drone.telemetry.health():
@@ -552,6 +573,20 @@ class TelemetryNode(Node):
                 self._publish_command_status(f'{ACTION_FAILED}: id={command.command_id}, PX4_NOT_CONNECTED', force=True)
                 continue
 
+            allowed, reason = self._action_policy_allows(command)
+            if not allowed:
+                self._publish_command_status(
+                    f'{ACTION_BLOCKED}: id={command.command_id}, action={command.action}, reason={reason}',
+                    force=True,
+                )
+                self._log_throttled(
+                    'action_policy_blocked',
+                    'warning',
+                    f'MAVSDK action blocked by policy: id={command.command_id}, action={command.action}, reason={reason}',
+                    1.0,
+                )
+                continue
+
             self._action_in_progress = True
             try:
                 if self._offboard_active:
@@ -593,6 +628,90 @@ class TelemetryNode(Node):
         while len(self._handled_action_key_order) > max_keys:
             old_key = self._handled_action_key_order.pop(0)
             self._handled_action_keys.discard(old_key)
+
+    def _action_policy_allows(self, command: MavsdkActionCommand) -> tuple[bool, str]:
+        action = str(command.action).strip().upper()
+        if action in ('LAND', 'RETURN_TO_LAUNCH', 'RTL', 'HOLD'):
+            return True, "ACTION_ESCAPE_ALLOWED"
+
+        if action == 'TAKEOFF':
+            state = self._action_state_snapshot()
+            ok, reason = self._action_state_fresh(
+                state,
+                'position_time',
+                'armed_time',
+                'landed_state_time',
+            )
+            if not ok:
+                return False, reason
+            if not state['armed']:
+                return False, 'PX4_NOT_ARMED'
+            if self._action_state_airborne(state):
+                return False, 'ALREADY_AIRBORNE'
+            return True, 'TAKEOFF_POLICY_OK'
+
+        if action == 'DO_ORBIT':
+            state = self._action_state_snapshot()
+            ok, reason = self._action_state_fresh(
+                state,
+                'position_time',
+                'local_position_time',
+                'landed_state_time',
+            )
+            if not ok:
+                return False, reason
+            if not self._action_state_airborne(state):
+                return False, 'NOT_AIRBORNE'
+            if not self._action_state_local_position_ready(state):
+                return False, 'LOCAL_POSITION_NOT_VALID'
+            return True, 'DO_ORBIT_POLICY_OK'
+
+        return True, 'NO_EXTRA_POLICY'
+
+    def _action_state_snapshot(self) -> dict:
+        with self._data_lock:
+            return {
+                'armed': bool(self._telemetry_data['armed']),
+                'relative_altitude': float(self._telemetry_data['relative_altitude']),
+                'local_position_valid': bool(self._telemetry_data['local_position_valid']),
+                'local_position_north': float(self._telemetry_data['local_position_north']),
+                'local_position_east': float(self._telemetry_data['local_position_east']),
+                'local_position_down': float(self._telemetry_data['local_position_down']),
+                'landed_state': str(self._telemetry_data['landed_state']).upper(),
+                'position_time': float(self._last_position_time),
+                'local_position_time': float(self._last_local_position_time),
+                'armed_time': float(self._last_armed_time),
+                'landed_state_time': float(self._last_landed_state_time),
+            }
+
+    def _action_state_fresh(self, state: dict, *time_keys: str) -> tuple[bool, str]:
+        now = time.monotonic()
+        for key in time_keys:
+            seen = float(state.get(key, 0.0))
+            if seen <= 0.0:
+                return False, f'{key.upper()}_NEVER_RECEIVED'
+            age = now - seen
+            if age > self._action_telemetry_timeout:
+                return False, f'{key.upper()}_STALE ({age:.2f}s)'
+        return True, 'ACTION_TELEMETRY_FRESH'
+
+    def _action_state_airborne(self, state: dict) -> bool:
+        landed_state = str(state.get('landed_state', '')).upper()
+        altitude = float(state.get('relative_altitude', 0.0))
+        if 'ON_GROUND' in landed_state or 'LANDED' in landed_state:
+            return False
+        if 'IN_AIR' in landed_state or 'TAKING_OFF' in landed_state:
+            return True
+        return altitude >= self._action_airborne_altitude_m
+
+    @staticmethod
+    def _action_state_local_position_ready(state: dict) -> bool:
+        if not bool(state.get('local_position_valid', False)):
+            return False
+        return all(
+            math.isfinite(float(state.get(key, float('nan'))))
+            for key in ('local_position_north', 'local_position_east', 'local_position_down')
+        )
 
     async def _execute_action_command(self, drone, command: MavsdkActionCommand) -> None:
         action = str(command.action).strip().upper()

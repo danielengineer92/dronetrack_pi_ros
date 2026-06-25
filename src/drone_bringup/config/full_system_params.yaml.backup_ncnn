@@ -149,7 +149,7 @@ control_node:
     min_battery_percent: 25.0   # block commands below this
     require_gps: false          # set true for outdoor flight
     require_armed: true         # block commands until pilot arms
-    min_altitude_m: 2.0         # reserved; altitude output held at 0 in yaw-only mode
+    min_altitude_m: 2.0         # descent floor; yaw-only mode commands zero vertical motion
 
     # ============================================================
     # Timing

@@ -117,7 +117,7 @@ control_node:
     min_battery_percent: 25.0   # block commands below this
     require_gps: false          # set true for outdoor flight
     require_armed: true         # block commands until pilot arms
-    min_altitude_m: 2.0         # reserved; altitude held by local NED down setpoint in stage 1
+    min_altitude_m: 2.0         # descent floor; stage 1 holds local NED altitude
 
     # ============================================================
     # Timing
