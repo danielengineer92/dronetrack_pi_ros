@@ -1018,6 +1018,13 @@ class TelemetryNode(Node):
             if not bool(getattr(command, 'position_valid', False)):
                 decision['reason'] = f'{BRIDGE_BAD_POSITION_COMMAND}: position_valid=false'
                 return decision
+            # Defense-in-depth: don't forward an absolute NED setpoint unless the
+            # bridge's OWN live telemetry says local position is currently valid.
+            # The command's position_valid bit can be stale if the EKF/GPS dropped
+            # out after the command was built upstream.
+            if not bool(self._telemetry_data.get('local_position_valid', False)):
+                decision['reason'] = f'{BRIDGE_BAD_POSITION_COMMAND}: local_position_invalid (live telemetry)'
+                return decision
             if not all(math.isfinite(v) for v in (north, east, down, yaw_deg)):
                 decision['reason'] = f'{BRIDGE_BAD_POSITION_COMMAND}: non_finite'
                 return decision

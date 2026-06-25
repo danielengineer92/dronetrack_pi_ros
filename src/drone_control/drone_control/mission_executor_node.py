@@ -696,6 +696,11 @@ class MissionExecutorNode(Node):
     def _enter_complete(self) -> None:
         self.transition(MissionState.COMPLETE)
         self.publish_offboard_request(False)
+        # De-assert autonomy too (mirrors the abort path). Otherwise the last
+        # autonomy_request from the active loop stays True and autonomy_manager
+        # can keep /drone/autonomy/enabled=true after the mission finishes while
+        # the target is still locked. The drone should be cleanly idle on COMPLETE.
+        self.publish_autonomy_request(False)
         self.publish_mission_command("IDLE", False, "mission complete")
         self.publish_state("complete")
         self.mission_active = False

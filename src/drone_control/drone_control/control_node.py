@@ -628,6 +628,14 @@ class ControlNode(Node):
         source_error_y: float = 0.0,
         update_yaw: bool = False,
     ) -> None:
+        # Revalidate local position every cycle. The hold anchor is captured once,
+        # but if the EKF/GPS later drops out, blindly re-sending the stale absolute
+        # NED setpoint would fly the drone to a wrong coordinate. Fall back to IDLE
+        # so PX4 holds on its own failsafe instead of chasing a stale anchor.
+        if not self.local_position_ready():
+            self.reset_position_hold_anchor()
+            self.publish_idle(STATUS_BLOCKED_NO_LOCAL_POSITION)
+            return
         current_time = time.time()
         if update_yaw:
             yaw_rad = self.update_yaw_target(yaw_rate, current_time)
